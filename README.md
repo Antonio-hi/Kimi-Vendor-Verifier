@@ -1,5 +1,7 @@
 # [Kimi Vendor Verifier](https://www.kimi.com/blog/kimi-vendor-verifier.html)
 
+> Evaluation Verifier for Kimi models with benchmark evaluation tools, anomaly detection, and reasoning bug fixes.
+
 English | [中文](README_zh.md)
 
 ## K3 Evaluation Results
