@@ -69,8 +69,8 @@ def run_eval(
     thinking_effort: str | None = None,
     **overrides,
 ):
-    """Run a single benchmark evaluation."""
-    task = BENCHMARKS[bench_name]
+    task_func = BENCHMARKS[bench_name]
+    task = task_func()
     config = BENCH_CONFIGS[bench_name]
 
     max_connections = overrides.get("max_connections", config["max_connections"])
@@ -85,11 +85,21 @@ def run_eval(
     print(f"temperature={temperature}, top_p={top_p}")
     print(f"thinking_effort={thinking_effort}")
     print(f"stream={stream}, extra_body={extra_body}")
+
+    if overrides.get("shuffle", False):
+        import random
+        seed = overrides.get("seed") or random.randint(1, 100000)
+        print(f"Shuffle dataset: TRUE (random seed={seed})")
+        task.dataset.shuffle(seed=seed)
+
     print(f"{'='*60}\n")
+
+    limit = overrides.get("limit", None)
 
     eval(
         [task],
         [model],
+        limit=limit,
         max_tokens=max_tokens,
         max_connections=max_connections,
         epochs=epochs,
@@ -182,6 +192,21 @@ def main():
             "thinking.effort=<value>."
         ),
     )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        help="Limit number of samples to evaluate (e.g. 200)",
+    )
+    parser.add_argument(
+        "--shuffle",
+        action="store_true",
+        help="Randomly shuffle dataset samples before slicing with --limit",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        help="Random seed for dataset shuffling",
+    )
     args = parser.parse_args()
 
     overrides = {}
@@ -189,6 +214,12 @@ def main():
         overrides["max_connections"] = args.max_connections
     if args.epochs is not None:
         overrides["epochs"] = args.epochs
+    if args.limit is not None:
+        overrides["limit"] = args.limit
+    if args.shuffle:
+        overrides["shuffle"] = True
+    if args.seed is not None:
+        overrides["seed"] = args.seed
 
     run_eval(
         args.bench,

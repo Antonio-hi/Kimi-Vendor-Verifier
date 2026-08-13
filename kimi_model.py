@@ -1,6 +1,10 @@
+import asyncio
+import json
 import logging
 import os
+import re
 import sys
+import time
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -26,7 +30,7 @@ from inspect_ai.model._openai import messages_to_openai as _messages_to_openai
 from inspect_ai.model._providers.openai_compatible import OpenAICompatibleAPI
 
 # Unlimited read timeout for thinking mode (model may think for a long time)
-STREAM_TIMEOUT = httpx.Timeout(timeout=None, connect=60.0)
+STREAM_TIMEOUT = httpx.Timeout(timeout=None, connect=600.0)
 
 RETRYABLE_READ_ERRORS = (
     HttpcoreReadError,
@@ -47,6 +51,41 @@ def _get_file_logger() -> logging.Logger:
         handler.setFormatter(logging.Formatter("%(asctime)s | %(message)s"))
         logger.addHandler(handler)
     return logger
+
+
+def _save_anomaly_case(
+    model_name: str,
+    request_messages: Any,
+    reasoning: str,
+    content: str,
+    reason: str,
+    event_type: str = "exclamation_anomaly",
+    elapsed_seconds: float = 0.0,
+):
+    """Save full input prompt and partial output of an anomaly or timeout trigger for debugging."""
+    try:
+        log_dir = Path(__file__).parent / "logs"
+        log_dir.mkdir(exist_ok=True)
+        anomaly_file = log_dir / "anomaly_cases.jsonl"
+
+        record = {
+            "timestamp": datetime.now().isoformat(),
+            "event_type": event_type,
+            "model": model_name,
+            "reason": reason,
+            "elapsed_seconds": round(elapsed_seconds, 2),
+            "messages": request_messages,
+            "output_reasoning": reasoning,
+            "output_content": content,
+            "reasoning_length": len(reasoning) if reasoning else 0,
+            "content_length": len(content) if content else 0,
+        }
+
+        with open(anomaly_file, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        print(f"\n[{event_type.upper()} LOGGED] Full case saved to {anomaly_file}")
+    except Exception as e:
+        print(f"[ERROR] Failed to save anomaly case log: {e}", file=sys.stderr)
 
 
 _file_logger = _get_file_logger()
@@ -118,12 +157,16 @@ class KimiAPI(OpenAICompatibleAPI):
         certain_provider: str | None = None,
         **model_args,
     ) -> None:
-        if certain_provider:
-            model_args.setdefault("default_headers", {})
-            model_args["default_headers"] = {"X-Msh-Internal-Certain-Provider": certain_provider}
+        client_timeout = model_args.pop("timeout", None)
+        self.client_timeout_sec = float(client_timeout) if client_timeout is not None else 600.0
         if "http_client" not in model_args:
+            effective_timeout = (
+                httpx.Timeout(timeout=float(client_timeout), connect=600.0)
+                if client_timeout is not None
+                else STREAM_TIMEOUT
+            )
             model_args["http_client"] = httpx.AsyncClient(
-                timeout=STREAM_TIMEOUT,
+                timeout=effective_timeout,
                 # http2=True,
             )
 
@@ -189,6 +232,30 @@ class KimiAPI(OpenAICompatibleAPI):
     async def _generate_completion(
         self, request: dict[str, Any], config: GenerateConfig
     ) -> ChatCompletion:
+        try:
+            return await asyncio.wait_for(
+                self._do_generate_completion(request, config),
+                timeout=self.client_timeout_sec,
+            )
+        except asyncio.TimeoutError:
+            _log_event("asyncio_timeout", "timeout", f"Request timed out after {self.client_timeout_sec}s", False, self.model_name)
+            partial_reasoning = "".join(getattr(self, "_last_streaming_reasoning", []))
+            partial_content = "".join(getattr(self, "_last_streaming_content", []))
+            _save_anomaly_case(
+                model_name=self.model_name,
+                request_messages=request.get("messages", []),
+                reasoning=partial_reasoning,
+                content=partial_content,
+                reason=f"asyncio_timeout_exceeded_{self.client_timeout_sec}s",
+                event_type="timeout",
+                elapsed_seconds=self.client_timeout_sec,
+            )
+            raise
+
+    async def _do_generate_completion(
+        self, request: dict[str, Any], config: GenerateConfig
+    ) -> ChatCompletion:
+        start_time = time.time()
         if self.stream:
             request["stream"] = True
             request["stream_options"] = {"include_usage": True}
@@ -196,7 +263,20 @@ class KimiAPI(OpenAICompatibleAPI):
         completion = cast(
             ChatCompletion, await self.client.chat.completions.create(**request)
         )
-        return self._normalize_finish_reason(completion)
+        completion = self._normalize_finish_reason(completion)
+        if completion.choices and completion.choices[0].finish_reason == "length":
+            choice = completion.choices[0]
+            _log_event("length_exceeded", "max_tokens", f"id={completion.id}, usage={completion.usage}", False, self.model_name)
+            _save_anomaly_case(
+                model_name=self.model_name,
+                request_messages=request.get("messages", []),
+                reasoning=getattr(choice.message, "reasoning_content", "") or "",
+                content=choice.message.content or "",
+                reason="max_tokens_exceeded",
+                event_type="length_exceeded",
+                elapsed_seconds=time.time() - start_time,
+            )
+        return completion
 
     def _normalize_finish_reason(self, completion: ChatCompletion) -> ChatCompletion:
         """Normalize non-standard finish_reason and record the original value."""
@@ -234,6 +314,8 @@ class KimiAPI(OpenAICompatibleAPI):
         """Accumulate stream chunks into ChatCompletion."""
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
+        self._last_streaming_content = content_parts
+        self._last_streaming_reasoning = reasoning_parts
         tool_calls_map: dict[int, dict[str, Any]] = {}
         usage = None
         model = ""
@@ -242,10 +324,27 @@ class KimiAPI(OpenAICompatibleAPI):
         created = 0
         started = False
 
+        start_time = time.time()
         response = await self.client.chat.completions.create(**request)
         try:
             async for chunk in response:
                 started = True
+                if (time.time() - start_time) > self.client_timeout_sec:
+                    elapsed = time.time() - start_time
+                    _log_event("wall_clock_timeout_aborted", "timeout", f"Request exceeded total timeout of {self.client_timeout_sec}s, aborting stream", False, self.model_name)
+                    _save_anomaly_case(
+                        model_name=self.model_name,
+                        request_messages=request.get("messages", []),
+                        reasoning="".join(reasoning_parts),
+                        content="".join(content_parts),
+                        reason=f"wall_clock_timeout_exceeded_{self.client_timeout_sec}s",
+                        event_type="timeout",
+                        elapsed_seconds=elapsed,
+                    )
+                    finish_reason = "length"
+                    await response.close()
+                    break
+
                 if chunk.id:
                     completion_id = chunk.id
                 if chunk.created:
@@ -264,9 +363,39 @@ class KimiAPI(OpenAICompatibleAPI):
                 if rc := getattr(delta, "reasoning_content", None):
                     if isinstance(rc, str):
                         reasoning_parts.append(rc)
+                        curr_r = "".join(reasoning_parts)
+                        if re.search(r'(!|！){128,}', curr_r):
+                            _log_event("exclamation_anomaly_aborted", "repetition", "128 consecutive exclamation marks detected, aborting stream", False, self.model_name)
+                            _save_anomaly_case(
+                                model_name=self.model_name,
+                                request_messages=request.get("messages", []),
+                                reasoning=curr_r,
+                                content="".join(content_parts),
+                                reason="128_exclamation_marks_in_reasoning",
+                                event_type="exclamation_anomaly",
+                                elapsed_seconds=time.time() - start_time,
+                            )
+                            finish_reason = "stop"
+                            await response.close()
+                            break
 
                 if delta.content:
                     content_parts.append(delta.content)
+                    curr_c = "".join(content_parts)
+                    if re.search(r'(!|！){128,}', curr_c):
+                        _log_event("exclamation_anomaly_aborted", "repetition", "128 consecutive exclamation marks detected, aborting stream", False, self.model_name)
+                        _save_anomaly_case(
+                            model_name=self.model_name,
+                            request_messages=request.get("messages", []),
+                            reasoning="".join(reasoning_parts),
+                            content=curr_c,
+                            reason="128_exclamation_marks_in_content",
+                            event_type="exclamation_anomaly",
+                            elapsed_seconds=time.time() - start_time,
+                        )
+                        finish_reason = "stop"
+                        await response.close()
+                        break
 
                 if delta.tool_calls:
                     for tc in delta.tool_calls:
@@ -323,6 +452,15 @@ class KimiAPI(OpenAICompatibleAPI):
 
         if finish_reason == "length":
             _log_event("length_exceeded", "max_tokens", f"id={completion_id}, usage={usage}", False, self.model_name)
+            _save_anomaly_case(
+                model_name=self.model_name,
+                request_messages=request.get("messages", []),
+                reasoning="".join(reasoning_parts),
+                content="".join(content_parts),
+                reason="max_tokens_exceeded",
+                event_type="length_exceeded",
+                elapsed_seconds=time.time() - start_time,
+            )
 
         # Normalize non-standard finish_reason values (e.g. "unexpected_state")
         # so inspect-ai's Choice model does not raise a validation error.
